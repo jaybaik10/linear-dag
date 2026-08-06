@@ -1,5 +1,6 @@
 import logging
 import os
+import time
 
 from collections import defaultdict
 from os import PathLike
@@ -24,6 +25,8 @@ def read_vcf(
     remove_indels: bool = False,
     remove_multiallelics: bool = False,
     sex: np.array = None,
+    split_multiallelics: bool = False,
+    logger: Optional[logging.Logger] = None,
 ):
     """Load genotype calls from a VCF/BCF file into sparse CSC format.
 
@@ -51,7 +54,10 @@ def read_vcf(
     - `remove_indels`: If `True`, skip indel records.
     - `remove_multiallelics`: If `True`, skip multiallelic variants. If
       `False`, multiallelic variants raise a `ValueError`.
+    - `split_multiallelics`: If `True`, emit one binary/dosage column per ALT.
+      This option is mutually exclusive with `remove_multiallelics`.
     - `sex`: Optional sex vector (`0` female / `1` male) for ploidy-aware filtering.
+    - `logger`: Optional logger for audit counters, timings, and duplicate warnings.
 
     **Returns:**
 
@@ -65,17 +71,40 @@ def read_vcf(
     **Raises:**
 
     - `ValueError`: If `samples` is provided but none are present in the VCF,
-      or if a multiallelic variant is encountered and `remove_multiallelics=False`.
+      if multiallelic removal and splitting are both enabled, or if a
+      multiallelic variant is encountered without either policy enabled.
     """
 
-    def _update_dict_from_vcf(var: cv.Variant, data: DefaultDict[str, list]) -> DefaultDict[str, list]:
+    def _update_dict_from_vcf(
+        var: cv.Variant, alt: str, data: DefaultDict[str, list]
+    ) -> DefaultDict[str, list]:
         data["CHROM"].append(var.CHROM)
         data["POS"].append(var.POS)
         data["ID"].append(var.ID)
         data["REF"].append(var.REF)
-        data["ALT"].append(",".join(var.ALT))
+        data["ALT"].append(alt)
 
         return data
+
+    if remove_multiallelics and split_multiallelics:
+        raise ValueError("remove_multiallelics and split_multiallelics are mutually exclusive")
+
+    active_logger = logger or logging.getLogger(__name__)
+    started_at = time.perf_counter()
+    counters = {
+        "input_records": 0,
+        "biallelic_records": 0,
+        "multiallelic_records": 0,
+        "emitted_columns": 0,
+        "biallelic_columns_emitted": 0,
+        "multiallelic_alt_columns_emitted": 0,
+        "missing_call_records_removed": 0,
+        "zero_carrier_alts_removed": 0,
+        "exact_duplicates_removed": 0,
+        "conflicting_duplicates_removed": 0,
+        "indel_alts_removed": 0,
+        "maf_alts_removed": 0,
+    }
 
     if samples is not None:
         # we parse header twice; once to pull samples, and then again later on with subset of samples
@@ -99,31 +128,28 @@ def read_vcf(
 
     ploidy = 1 if phased else 2
 
-    # push most of the branching up here to define functions for fewer branch conditions during loop
-    if phased:
-        read_gt = lambda var: np.ravel(np.asarray(var.genotype.array())[:, :2])  # noqa: E731
-    else:
-        read_gt = lambda var: var.gt_types  # noqa: E731
-
     if sex is not None:
-        mask = 2 * np.where(sex == 1)[0] + 1
-        indices_to_keep = np.array([i for i in range(2 * len(vcf.samples)) if i not in mask])
+        if not phased:
+            raise ValueError("sex/ploidy masking is supported only when phased=True")
+        if len(sex) != len(vcf.samples):
+            raise ValueError("sex vector length must match the number of loaded VCF samples")
+        haplotypes_to_keep = np.ones(2 * len(vcf.samples), dtype=bool)
+        haplotypes_to_keep[2 * np.where(sex == 1)[0] + 1] = False
+        indices_to_keep = np.flatnonzero(haplotypes_to_keep)
 
-    def final_read(var, flip_minor_alleles):
-        gts = read_gt(var)
-        if sex is not None:
-            gts = gts[indices_to_keep]
-            assert np.all(
-                (gts == 0) | (gts == 1)
-            ), "Haplotype vector contains non 0 or 1 values. Check genotype data or sex vector."
+    def read_alleles(var):
+        alleles = np.asarray(var.genotype.array())[:, :2]
+        if phased:
+            alleles = np.ravel(alleles)
+            if sex is not None:
+                alleles = alleles[indices_to_keep]
+            return alleles
+        return alleles
 
-        if not flip_minor_alleles:
-            return gts, False
-        af = np.mean(gts) / ploidy
-        if af > 0.5:
-            return ploidy - gts, True
-        else:
-            return gts, False
+    def derive_alt_column(alleles, alt_index):
+        if phased:
+            return (alleles == alt_index).astype(np.int8)
+        return np.sum(alleles == alt_index, axis=1, dtype=np.int8)
 
     var_table = defaultdict(list)
     if region:
@@ -136,44 +162,109 @@ def read_vcf(
         end = np.inf
 
     variants = vcf(region) if region else vcf
+    seen_variants = {}
 
-    # TODO: handle missing data
     for var in variants:
         if (var.POS < start) or (var.POS > end):
             continue  # ignore indels that are outside of region
 
-        if len(var.ALT) > 1:
+        counters["input_records"] += 1
+        is_multiallelic = len(var.ALT) > 1
+        counters["multiallelic_records" if is_multiallelic else "biallelic_records"] += 1
+
+        if is_multiallelic:
             if remove_multiallelics:
                 continue
-            variant_id = var.ID if var.ID is not None else "."
-            raise ValueError(
-                "Multiallelic variant encountered in VCF/BCF input: "
-                f"{var.CHROM}:{var.POS} ID={variant_id} REF={var.REF} ALT={','.join(var.ALT)}. "
-                "Multiallelic variants are not supported by default; use "
-                "`remove_multiallelics=True` or `--remove-multiallelics` to exclude them."
-            )
+            if not split_multiallelics:
+                variant_id = var.ID if var.ID is not None else "."
+                raise ValueError(
+                    "Multiallelic variant encountered in VCF/BCF input: "
+                    f"{var.CHROM}:{var.POS} ID={variant_id} REF={var.REF} ALT={','.join(var.ALT)}. "
+                    "Multiallelic variants are not supported by default; use "
+                    "`remove_multiallelics=True`/`--remove-multiallelics` to exclude them or "
+                    "`split_multiallelics=True`/`--split-multiallelics` to split them."
+                )
 
-        if remove_indels:
-            if any(len(alt) != 1 for alt in var.ALT) or len(var.REF) != 1:
+        alleles = read_alleles(var)
+        if split_multiallelics:
+            # -1 is a VCF missing allele. cyvcf2 uses -2 only as padding for a
+            # valid haploid call, and sex/ploidy masking removes that slot above.
+            if np.any(alleles == -1):
+                counters["missing_call_records_removed"] += 1
+                continue
+            if phased and np.any(alleles < 0):
+                raise ValueError(
+                    f"Unexpected ploidy at {var.CHROM}:{var.POS}; "
+                    "provide a sex vector for haploid chromosome calls"
+                )
+        elif phased and sex is not None:
+            assert np.all(
+                (alleles == 0) | (alleles == 1)
+            ), "Haplotype vector contains non 0 or 1 values. Check genotype data or sex vector."
+
+        alts = var.ALT if split_multiallelics else var.ALT[:1]
+        for alt_index, alt in enumerate(alts, start=1):
+            if remove_indels and (len(var.REF) != 1 or len(alt) != 1):
+                counters["indel_alts_removed"] += 1
                 continue
 
-        gts, is_flipped = final_read(var, flip_minor_alleles)
-
-        if maf_filter is not None:
-            af = np.mean(gts) / ploidy
-            if (af < maf_filter) or (1 - af < maf_filter):
+            if split_multiallelics:
+                raw_gts = derive_alt_column(alleles, alt_index)
+            elif phased:
+                raw_gts = alleles
+            else:
+                raw_gts = var.gt_types
+            key = (var.CHROM, var.POS, var.REF, alt)
+            if split_multiallelics and key in seen_variants:
+                first_id, first_gts = seen_variants[key]
+                if np.array_equal(first_gts, raw_gts):
+                    counters["exact_duplicates_removed"] += 1
+                else:
+                    counters["conflicting_duplicates_removed"] += 1
+                    active_logger.warning(
+                        "Conflicting duplicate variant skipped at %s:%s %s>%s (first ID=%s, later ID=%s)",
+                        var.CHROM,
+                        var.POS,
+                        var.REF,
+                        alt,
+                        first_id if first_id is not None else ".",
+                        var.ID if var.ID is not None else ".",
+                    )
                 continue
 
-        (idx,) = np.where(gts != 0)
-        data.append(gts[idx])
-        idxs.append(idx)
-        ptrs.append(ptrs[-1] + len(idx))
-        flip.append(is_flipped)
-        var_table = _update_dict_from_vcf(var, var_table)
+            if split_multiallelics and not np.any(raw_gts):
+                counters["zero_carrier_alts_removed"] += 1
+                continue
+
+            af = np.mean(raw_gts) / ploidy
+            if maf_filter is not None and (af < maf_filter or 1 - af < maf_filter):
+                counters["maf_alts_removed"] += 1
+                continue
+
+            is_flipped = bool(flip_minor_alleles and af > 0.5)
+            gts = ploidy - raw_gts if is_flipped else raw_gts
+            (idx,) = np.where(gts != 0)
+
+            # These aligned structures are updated together only after every
+            # filter and duplicate check for this ALT has passed.
+            data.append(gts[idx])
+            idxs.append(idx)
+            ptrs.append(ptrs[-1] + len(idx))
+            flip.append(is_flipped)
+            var_table = _update_dict_from_vcf(var, alt, var_table)
+            if split_multiallelics:
+                seen_variants[key] = (var.ID, raw_gts.copy())
+            counters["emitted_columns"] += 1
+            counters["multiallelic_alt_columns_emitted" if is_multiallelic else "biallelic_columns_emitted"] += 1
 
     v_info = pl.DataFrame(var_table)
 
     if len(data) == 0:
+        active_logger.info(
+            "VCF read audit: %s elapsed_seconds=%.3f matrix_shape=None nnz=0",
+            counters,
+            time.perf_counter() - started_at,
+        )
         return None, None, None, None
 
     data = np.concatenate(data)
@@ -183,6 +274,14 @@ def read_vcf(
         (data, idxs, ptrs), shape=(gts.shape[0], len(ptrs) - 1)
     )  # some samples may have no variants, so shape must be specified
     flip = np.array(flip)
+
+    active_logger.info(
+        "VCF read audit: %s elapsed_seconds=%.3f matrix_shape=%s nnz=%s",
+        counters,
+        time.perf_counter() - started_at,
+        genotypes.shape,
+        genotypes.nnz,
+    )
 
     return genotypes, flip, v_info, iids
 
