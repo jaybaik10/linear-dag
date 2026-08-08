@@ -1,3 +1,4 @@
+import hashlib
 import logging
 import os
 import time
@@ -13,6 +14,20 @@ import polars as pl
 from numpy.typing import NDArray
 from scipy.io import mmread
 from scipy.sparse import csc_matrix
+
+
+_DEFAULT_VCF_PROGRESS_SECONDS = 60.0
+
+
+def _genotype_digest(genotypes: NDArray) -> bytes:
+    """Return a fixed-size digest without retaining the genotype array."""
+
+    contiguous = np.ascontiguousarray(genotypes)
+    digest = hashlib.blake2b(digest_size=16)
+    digest.update(contiguous.dtype.str.encode())
+    digest.update(np.asarray(contiguous.shape, dtype=np.int64).tobytes())
+    digest.update(memoryview(contiguous).cast("B"))
+    return digest.digest()
 
 
 def read_vcf(
@@ -91,6 +106,21 @@ def read_vcf(
 
     active_logger = logger or logging.getLogger(__name__)
     started_at = time.perf_counter()
+    progress_interval_raw = os.getenv(
+        "KODAMA_VCF_PROGRESS_SECONDS", str(_DEFAULT_VCF_PROGRESS_SECONDS)
+    )
+    try:
+        progress_interval_seconds = float(progress_interval_raw)
+        if progress_interval_seconds < 0:
+            raise ValueError
+    except ValueError:
+        active_logger.warning(
+            "Invalid KODAMA_VCF_PROGRESS_SECONDS=%r; using %.0f seconds",
+            progress_interval_raw,
+            _DEFAULT_VCF_PROGRESS_SECONDS,
+        )
+        progress_interval_seconds = _DEFAULT_VCF_PROGRESS_SECONDS
+    last_progress_at = started_at
     counters = {
         "input_records": 0,
         "biallelic_records": 0,
@@ -164,11 +194,28 @@ def read_vcf(
     variants = vcf(region) if region else vcf
     seen_variants = {}
 
+    active_logger.info(
+        "Starting VCF iteration: path=%s region=%s samples=%s phased=%s split_multiallelics=%s "
+        "progress_interval_seconds=%s",
+        path, region, len(iids), phased, split_multiallelics, progress_interval_seconds,
+    )
+
     for var in variants:
         if (var.POS < start) or (var.POS > end):
             continue  # ignore indels that are outside of region
 
         counters["input_records"] += 1
+        now = time.perf_counter()
+        if progress_interval_seconds and now - last_progress_at >= progress_interval_seconds:
+            active_logger.info(
+                "VCF progress: records=%s emitted_columns=%s unique_keys=%s "
+                "exact_duplicates=%s conflicting_duplicates=%s buffered_nonzeros=%s "
+                "elapsed_seconds=%.1f",
+                counters["input_records"], counters["emitted_columns"], len(seen_variants),
+                counters["exact_duplicates_removed"],
+                counters["conflicting_duplicates_removed"], ptrs[-1], now - started_at,
+            )
+            last_progress_at = now
         is_multiallelic = len(var.ALT) > 1
         counters["multiallelic_records" if is_multiallelic else "biallelic_records"] += 1
 
@@ -216,8 +263,8 @@ def read_vcf(
                 raw_gts = var.gt_types
             key = (var.CHROM, var.POS, var.REF, alt)
             if split_multiallelics and key in seen_variants:
-                first_id, first_gts = seen_variants[key]
-                if np.array_equal(first_gts, raw_gts):
+                first_id, first_digest = seen_variants[key]
+                if first_digest == _genotype_digest(raw_gts):
                     counters["exact_duplicates_removed"] += 1
                 else:
                     counters["conflicting_duplicates_removed"] += 1
@@ -253,10 +300,16 @@ def read_vcf(
             flip.append(is_flipped)
             var_table = _update_dict_from_vcf(var, alt, var_table)
             if split_multiallelics:
-                seen_variants[key] = (var.ID, raw_gts.copy())
+                seen_variants[key] = (var.ID, _genotype_digest(raw_gts))
             counters["emitted_columns"] += 1
             counters["multiallelic_alt_columns_emitted" if is_multiallelic else "biallelic_columns_emitted"] += 1
 
+    active_logger.info(
+        "Finished VCF iteration: records=%s emitted_columns=%s unique_keys=%s "
+        "buffered_nonzeros=%s elapsed_seconds=%.1f",
+        counters["input_records"], counters["emitted_columns"], len(seen_variants),
+        ptrs[-1], time.perf_counter() - started_at,
+    )
     v_info = pl.DataFrame(var_table)
 
     if len(data) == 0:
@@ -267,13 +320,28 @@ def read_vcf(
         )
         return None, None, None, None
 
+    active_logger.info(
+        "Starting array concatenation: columns=%s buffered_nonzeros=%s", len(data), ptrs[-1]
+    )
     data = np.concatenate(data)
     idxs = np.concatenate(idxs)
     ptrs = np.array(ptrs)
+    active_logger.info(
+        "Finished array concatenation: columns=%s nonzeros=%s elapsed_seconds=%.1f",
+        len(ptrs) - 1, len(data), time.perf_counter() - started_at,
+    )
+    active_logger.info(
+        "Starting CSC construction: rows=%s columns=%s nonzeros=%s",
+        gts.shape[0], len(ptrs) - 1, len(data),
+    )
     genotypes = csc_matrix(
         (data, idxs, ptrs), shape=(gts.shape[0], len(ptrs) - 1)
     )  # some samples may have no variants, so shape must be specified
     flip = np.array(flip)
+    active_logger.info(
+        "Finished CSC construction: matrix_shape=%s nnz=%s elapsed_seconds=%.1f",
+        genotypes.shape, genotypes.nnz, time.perf_counter() - started_at,
+    )
 
     active_logger.info(
         "VCF read audit: %s elapsed_seconds=%.3f matrix_shape=%s nnz=%s",
