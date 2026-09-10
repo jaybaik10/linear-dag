@@ -1,7 +1,9 @@
 import gzip
 import logging
 import os
+import resource
 import subprocess
+import sys
 import time
 
 from os import PathLike
@@ -12,7 +14,13 @@ import numpy as np
 import polars as pl
 import scipy.sparse as sp
 
-from .core.brick_graph import BrickGraph, merge_brick_graphs, read_graph_from_disk
+from .core.brick_graph import (
+    BrickGraph,
+    get_graph_statistics,
+    merge_brick_graphs,
+    merge_brick_graphs_into,
+    read_graph_from_disk,
+)
 from .core.lineararg import LinearARG, make_triangular, remove_degree_zero_nodes
 from .core.one_summed_cy import linearize_brick_graph
 from .core.recombination_methods import _recombination_class
@@ -42,6 +50,11 @@ def _check_cached_recombination_method(path, method):
         )
 
 
+def _peak_memory_mb() -> float:
+    maximum_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return maximum_rss / (1024 * 1024) if sys.platform == "darwin" else maximum_rss / 1024
+
+
 def compress_vcf(
     input_vcf: Union[str, PathLike],
     output_h5: Union[str, PathLike],
@@ -53,6 +66,7 @@ def compress_vcf(
     remove_multiallelics: bool = False,
     add_individual_nodes: bool = False,
     logger: Optional[Union[logging.Logger, MemoryLogger]] = None,
+    split_multiallelics: bool = False,
     recombination_method: str = "legacy",
 ):
     """Compress a VCF file into a [`linear_dag.core.lineararg.LinearARG`][] HDF5 file.
@@ -78,6 +92,8 @@ def compress_vcf(
     - `remove_indels`: Whether to remove indel variants.
     - `remove_multiallelics`: Whether to exclude multiallelic sites instead of
       raising an error.
+    - `split_multiallelics`: Whether to emit one variant column per ALT allele.
+      For multi-step compression, keep the multiallelic choice fixed for the run.
     - `add_individual_nodes`: Whether to append individual nodes before writing.
 
     **Returns:**
@@ -103,6 +119,7 @@ def compress_vcf(
         maf_filter=maf_filter,
         snps_only=remove_indels,
         remove_multiallelics=remove_multiallelics,
+        split_multiallelics=split_multiallelics,
     )
     logger.info(f"Number of variants: {linarg.shape[1]}")
     logger.info(f"Number of samples: {linarg.shape[0]}")
@@ -143,6 +160,7 @@ def msc_step0(
     sex_path: Optional[Union[str, PathLike]] = None,
     mount_point: Optional[Union[str, PathLike]] = None,
     logger: Optional[Union[logging.Logger, MemoryLogger]] = None,
+    split_multiallelics: bool = False,
 ):
     """Plan jobs for the multi-step compression pipeline.
 
@@ -155,6 +173,10 @@ def msc_step0(
         `bcftools` is required because genomic extents are discovered by shelling
         out to `bcftools query`.
 
+        Choose the multiallelic behavior when creating the run and keep it fixed
+        while resuming later steps. Start a new output directory to change between
+        rejection, removal, and ALT-specific splitting.
+
     **Arguments:**
 
     - `vcf_metadata`: Path to the metadata table describing per-chromosome VCF inputs.
@@ -166,6 +188,7 @@ def msc_step0(
     - `maf`: Optional MAF threshold propagated to downstream steps.
     - `remove_indels`: Whether downstream jobs should exclude indels.
     - `remove_multiallelics`: Whether downstream jobs should exclude multiallelic sites.
+    - `split_multiallelics`: Whether downstream jobs should emit one column per ALT.
     - `sex_path`: Optional path to sex annotations propagated to downstream steps.
     - `mount_point`: Optional path prefix prepended to discovered VCF paths.
     - `logger`: Optional logger.
@@ -175,6 +198,8 @@ def msc_step0(
     - `None`. Planning metadata are written to disk under `out`.
     """
     logger = _coerce_logger(logger)
+    if remove_multiallelics and split_multiallelics:
+        raise ValueError("remove_multiallelics and split_multiallelics are mutually exclusive")
     os.makedirs(out, exist_ok=True)
 
     vcf_meta = pl.read_csv(vcf_metadata, separator=" ")
@@ -244,6 +269,7 @@ def msc_step0(
         "maf": str(maf),
         "remove_indels": str(remove_indels),
         "remove_multiallelics": str(remove_multiallelics),
+        "split_multiallelics": str(split_multiallelics),
         "sex_path": str(sex_path),
         "mount_point": "" if mount_point is None else str(mount_point),
     }
@@ -284,16 +310,18 @@ def msc_step1(
     region = job["small_region"].item()
 
     params = pl.read_parquet_metadata(jobs_metadata)
-    flip_minor_alleles = params["flip_minor_alleles"]
+    flip_minor_alleles = params["flip_minor_alleles"] == "True"
     keep = None if params["keep"] == "None" else params["keep"]
     maf = None if params["maf"] == "None" else float(params["maf"])
     remove_indels = params["remove_indels"] == "True"
-    remove_multiallelics = params["remove_multiallelics"] == "True"
+    remove_multiallelics = params.get("remove_multiallelics", "False") == "True"
+    split_multiallelics = params.get("split_multiallelics", "False") == "True"
     sex_path = None if params["sex_path"] == "None" else params["sex_path"]
     mount_point = params["mount_point"]
     out = params["out"]
 
-    if os.path.exists(f"{mount_point}{out}/genotype_matrices/{small_job_id}_{region}.h5"):
+    genotype_path = f"{mount_point}{out}/genotype_matrices/{small_job_id}_{region}.h5"
+    if os.path.exists(genotype_path):
         logger.info(f"Genotype matrix for {small_job_id}_{region} already exists. Skipping.")
     else:
         make_genotype_matrix(
@@ -306,11 +334,13 @@ def msc_step1(
             maf_filter=maf,
             remove_indels=remove_indels,
             remove_multiallelics=remove_multiallelics,
+            split_multiallelics=split_multiallelics,
             sex_path=sex_path,
             logger=logger,
         )
 
-    if os.path.exists(f"{mount_point}{out}/forward_backward_graphs/{small_job_id}_{region}_forward_graph.h5"):
+    forward_graph_path = f"{mount_point}{out}/forward_backward_graphs/{small_job_id}_{region}_forward_graph.h5"
+    if os.path.exists(forward_graph_path):
         logger.info(f"Forward backward graph for {small_job_id}_{region} already exists. Skipping.")
     else:
         run_forward_backward(
@@ -735,6 +765,7 @@ def make_genotype_matrix(
     remove_multiallelics: bool = False,
     sex_path=None,
     logger: Optional[Union[logging.Logger, MemoryLogger]] = None,
+    split_multiallelics: bool = False,
 ):
     """Stream one regional genotype matrix plus variant metadata sidecars.
 
@@ -748,7 +779,8 @@ def make_genotype_matrix(
         and a sentinel metadata text file so downstream steps can skip them
         deterministically.
 
-        Multiallelic variants raise an error unless `remove_multiallelics=True`.
+        Multiallelic variants raise an error unless removal or splitting is enabled.
+        The setting comes from Step 0 and remains fixed for the run.
     """
     os.makedirs(f"{out}/logs/", exist_ok=True)
     os.makedirs(f"{out}/variant_metadata/", exist_ok=True)
@@ -780,7 +812,9 @@ def make_genotype_matrix(
         maf_filter=maf_filter,
         remove_indels=remove_indels,
         remove_multiallelics=remove_multiallelics,
+        split_multiallelics=split_multiallelics,
         sex=sex,
+        logger=logger,
     )
     if v_info is None:
         logger.info("No variants found")
@@ -790,7 +824,20 @@ def make_genotype_matrix(
         return None
 
     t2 = time.time()
+    with h5py.File(genotype_path, "r") as f:
+        shape = tuple(f["shape"][:])
+        nnz = int(f["data"].shape[0])
     logger.info(f"VCF streaming completed in {np.round(t2 - t1, 3)} seconds")
+    logger.info(
+        "Step-1 genotype audit: remove_multiallelics=%s split_multiallelics=%s "
+        "shape=%s nnz=%s elapsed_seconds=%.3f peak_memory_mb=%.1f",
+        remove_multiallelics,
+        split_multiallelics,
+        shape,
+        nnz,
+        t2 - t1,
+        _peak_memory_mb(),
+    )
     logger.info("Saving variant metadata")
 
     v_info.write_csv(f"{out}/variant_metadata/{partition_number}_{region}.txt", separator=" ")
@@ -896,18 +943,23 @@ def reduction_union_recom(
 
     logger.info("Combining nodes and computing reduction union")
     t3 = time.time()
-    brick_graph, variant_indices = BrickGraph.combine_graphs(forward_graph, backward_graph, m)
+    if recombination_method == "legacy":
+        graph_input, variant_indices = BrickGraph.combine_graphs_packed(forward_graph, backward_graph, m)
+    else:
+        graph_input, variant_indices = BrickGraph.combine_graphs(forward_graph, backward_graph, m)
     del forward_graph, backward_graph
     t4 = time.time()
     logger.info(f"Combined nodes and computed reduction union in {np.round(t4 - t3, 3)} seconds")
 
-    for i in sample_indices:
-        assert len(list(brick_graph.successors(int(i)))) == 0
-
     logger.info("Finding recombinations (%s)", recombination_method)
     t5 = time.time()
-    recom = recombination_cls.from_graph(brick_graph)
-    del brick_graph
+    if recombination_method == "legacy":
+        recom = recombination_cls.from_packed_edges(graph_input)
+    else:
+        recom = recombination_cls.from_graph(graph_input)
+    del graph_input
+    for i in sample_indices:
+        assert len(list(recom.successors(int(i)))) == 0
     recom.find_recombinations()
     t6 = time.time()
     logger.info(f"Found recombinations in {np.round(t6 - t5, 3)} seconds")
@@ -1025,23 +1077,62 @@ def merge(
     logger.info("Merging brick graphs")
     t1 = time.time()
 
-    merged_graph, variant_indices, num_samples, index_mapping = merge_brick_graphs(
-        f"{mount_point}{out}/brick_graph_partitions", partition_identifiers
-    )
+    brick_graph_dir = f"{mount_point}{out}/brick_graph_partitions"
+    num_samples, number_of_nodes, number_of_edges = get_graph_statistics(brick_graph_dir, partition_identifiers)
+    edge_capacity = max(number_of_edges + 2, (5 * number_of_edges + 3) // 4)
+    node_capacity = number_of_nodes + number_of_edges // 4 + 1
+    if recombination_method == "legacy":
+        merged_graph_recom = recombination_cls(node_capacity, edge_capacity)
+        merged_graph_recom._limit_initial_edge_capacity(number_of_edges + 2)
+        variant_indices, num_samples, merged_number_of_nodes, merged_number_of_edges = merge_brick_graphs_into(
+            merged_graph_recom,
+            brick_graph_dir,
+            partition_identifiers,
+            num_samples,
+            number_of_nodes,
+        )
+        if merged_number_of_nodes != number_of_nodes or merged_number_of_edges != number_of_edges:
+            raise ValueError("Merged graph size does not match partition metadata")
+    else:
+        merged_graph, variant_indices, num_samples, _ = merge_brick_graphs(brick_graph_dir, partition_identifiers)
     t2 = time.time()
     logger.info(f"Brick graphs merged in {np.round(t2 - t1, 3)} seconds")
+    logger.info(
+        "Step 3 graph capacity - active_edges: %s, reserved_edges: %s, fill_ratio: %.3f",
+        number_of_edges,
+        edge_capacity,
+        number_of_edges / edge_capacity if edge_capacity else 0.0,
+    )
 
     logger.info("Finding recombinations (%s)", recombination_method)
     t3 = time.time()
-    merged_graph_recom = recombination_cls.from_graph(merged_graph)
+    if recombination_method == "legacy":
+        merged_graph_recom.compute_cliques()
+        # Keep heap ties identical to the original merge-then-copy path.
+        merged_graph_recom.collect_cliques(number_of_edges + 2)
+    else:
+        merged_graph_recom = recombination_cls.from_graph(merged_graph)
+        del merged_graph
     merged_graph_recom.find_recombinations()
+    if recombination_method == "legacy" and merged_graph_recom.max_edges != number_of_edges + 2:
+        raise RuntimeError("Recombination exceeded its two-edge working reserve")
     t4 = time.time()
     logger.info(f"Recombinations found in {np.round(t4 - t3, 3)} seconds")
+    if recombination_method == "legacy":
+        merged_graph_recom.release_workspace()
+        merged_graph_recom._activate_initial_edge_reserve()
     logger.info("Linearizing brick graph")
     t5 = time.time()
     A = sp.csc_matrix(linearize_brick_graph(merged_graph_recom))
     t6 = time.time()
     logger.info(f"Linearized brick graph in {np.round(t6 - t5, 3)} seconds")
+    logger.info(
+        "Step 3 final graph capacity - active_edges: %s, edge_capacity: %s, fallback_expanded: %s",
+        merged_graph_recom.number_of_edges,
+        merged_graph_recom.max_edges,
+        merged_graph_recom.max_edges > edge_capacity,
+    )
+    del merged_graph_recom
     sample_indices = np.arange(num_samples)
 
     logger.info("Reading variant metadata and flip")
@@ -1090,6 +1181,27 @@ def merge(
     return
 
 
+def _read_genotype_partition_stats(filename):
+    """Read per-column counts without materializing a SciPy sparse matrix."""
+    with h5py.File(filename, "r") as f:
+        num_rows, num_columns = map(int, f["shape"][:])
+        indptr = np.asarray(f["indptr"][:], dtype=np.int64)
+        data = f["data"][:]
+
+    column_nnz = np.diff(indptr)
+    folded_nnz = int(np.minimum(column_nnz, num_rows - column_nnz).sum(dtype=np.int64))
+    sum_dtype = np.float64 if np.issubdtype(data.dtype, np.floating) else np.int64
+    allele_counts = np.zeros(num_columns, dtype=sum_dtype)
+    nonempty_columns = np.flatnonzero(column_nnz)
+    if nonempty_columns.size:
+        allele_counts[nonempty_columns] = np.add.reduceat(
+            data,
+            indptr[nonempty_columns],
+            dtype=sum_dtype,
+        )
+    return folded_nnz, allele_counts
+
+
 def get_linarg_stats(out, mount_point, partition_identifiers, partition_identifier, linarg=None):
     """Compute and persist validation stats for a large-partition LinearARG.
 
@@ -1121,18 +1233,11 @@ def get_linarg_stats(out, mount_point, partition_identifiers, partition_identifi
     genotypes_nnz = 0
     allele_counts = []
     for p_id in partition_identifiers:
-        with h5py.File(f"{mount_point}{out}/genotype_matrices/{p_id}.h5", "r") as f:
-            genotypes = sp.csc_matrix((f["data"][:], f["indices"][:], f["indptr"][:]), shape=f["shape"][:])
-
-        genotypes_nnz += np.sum(
-            [
-                np.minimum(genotypes[:, i].nnz, genotypes.shape[0] - genotypes[:, i].nnz)
-                for i in range(genotypes.shape[1])
-            ]
+        partition_nnz, partition_allele_counts = _read_genotype_partition_stats(
+            f"{mount_point}{out}/genotype_matrices/{p_id}.h5"
         )
-        v_0 = np.ones(genotypes.shape[0])
-        allele_count_from_genotypes = v_0 @ genotypes
-        allele_counts.append(allele_count_from_genotypes)
+        genotypes_nnz += partition_nnz
+        allele_counts.append(partition_allele_counts)
     allele_counts_from_genotype = np.concatenate(allele_counts)
 
     stats = [
