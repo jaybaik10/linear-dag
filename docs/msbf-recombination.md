@@ -1,5 +1,37 @@
 # Maximal-support block factorization
 
+## Combined AoU fork branch
+
+This integration combines upstream `741abd6477481ba63d6e3f5d808a9f968b08a5e1`,
+native multiallelic splitting from `7083d7cd631d5c90d41bb205a75f855131cff2d5`,
+and rare-variant augmentation from fork main `a3bbc0d26f5dec5a0f6d91bad4bdeca7a6e96c51`.
+
+Use `--split-multiallelics` during `compress` or multi-step `step0`, and
+`--recombination-method msbf` during `compress` or each of multi-step `step2`
+and `step3`. Splitting emits one ALT-specific column per retained ALT and,
+as in the latest multiallelic branch, retains duplicate variant columns.
+
+```python
+linarg = LinearARG.from_vcf(
+    "input.vcf.gz", split_multiallelics=True, recombination_method="msbf"
+)
+```
+
+The fork's packed Step 2 construction and direct Step 3 construction remain
+enabled for `legacy`. MSBF uses upstream's graph construction paths; it does
+not inherit those two legacy-specific memory optimizations. Measure runtime
+and memory in an AoU pilot before choosing production resources.
+
+Rare-variant augmentation is available through `augment_rare_variants_file`
+and `LinearARG.augment_rare_variants_file`. It accepts one IID per individual
+or matching adjacent IID pairs from haplotype-level compression. Ambiguous
+pairs and duplicate individual IDs are rejected. Added rare variants preserve
+diploid dosages; their phase is not inferred.
+
+For fork compatibility, the trailing positional `split_multiallelics` argument
+is retained in `LinearARG.from_vcf` and `compress_vcf`; select the new
+`recombination_method` by keyword.
+
 ## Selecting the algorithm
 
 Compression uses `legacy`, the existing heap-based two-parent method, by

@@ -1,0 +1,237 @@
+from __future__ import annotations
+
+import h5py
+import numpy as np
+import polars as pl
+import pytest
+
+from scipy.sparse import csc_matrix
+
+from linear_dag import augment_rare_variants_file, LinearARG, read_rare_variant_carriers
+
+
+def _write_small_block(path):
+    # Variant 100 is carried on the first haplotype. Sample nodes are trailing
+    # nodes in reverse row order, matching the LinearARG storage invariant.
+    adjacency = csc_matrix(
+        (np.ones(1, dtype=np.int8), (np.array([4]), np.array([0]))),
+        shape=(5, 5),
+    )
+    linarg = LinearARG(
+        adjacency,
+        np.array([0], dtype=np.int32),
+        np.array([False]),
+        np.int32(4),
+        variants=pl.DataFrame({"CHROM": ["1"], "POS": [100], "ID": ["existing"], "REF": ["A"], "ALT": ["G"]}).lazy(),
+        iids=pl.Series(["iid1", "iid2"]),
+    ).add_individual_nodes()
+    linarg.write(path, block_info={"chrom": "1", "start": 1, "end": 1000})
+    return linarg
+
+
+def test_augment_rare_variants_file_preserves_diploid_dosage(tmp_path):
+    input_h5 = tmp_path / "input.h5"
+    output_h5 = tmp_path / "output.h5"
+    carrier_table = tmp_path / "carriers.tsv"
+    original = _write_small_block(input_h5)
+    carrier_table.write_text(
+        "CHROM\tPOS\tID\tREF\tALT\tIID\tDOSAGE\n"
+        "1\t125\treuse-existing\tC\tT\tiid1\t1\n"
+        "1\t150\tnew-node\tG\tA\tiid2\t1\n"
+        "1\t151\treuse-new\tT\tC\tiid2\t1\n"
+        "1\t160\thomozygous\tA\tC\tiid1\t2\n"
+    )
+
+    stats = augment_rare_variants_file(input_h5, carrier_table, output_h5)
+
+    assert stats.variants_added == 4
+    assert stats.direct_singletons == 3
+    assert stats.reused_existing_nodes == 0
+    assert stats.reused_new_nodes == 0
+    assert stats.nodes_added == 1
+    assert stats.edges_added == 2
+    assert output_h5.exists()
+    assert original.shape == (4, 1)
+
+    block = "1:1-1000"
+    augmented = LinearARG.read(output_h5, block=block, load_metadata=True)
+    dense_haplotypes = augmented @ np.eye(augmented.shape[1])
+    dense_diploid = dense_haplotypes[0::2] + dense_haplotypes[1::2]
+    np.testing.assert_array_equal(
+        dense_diploid,
+        np.array(
+            [
+                [1, 1, 0, 0, 2],
+                [0, 0, 1, 1, 0],
+            ]
+        ),
+    )
+    assert augmented.variants.collect().get_column("POS").to_list() == [100, 125, 150, 151, 160]
+    np.testing.assert_array_equal(augmented.allele_counts, np.array([1, 1, 1, 1, 2]))
+    assert augmented.n_individuals == 2
+
+    variant_nodes = dict(
+        zip(augmented.variants.collect().get_column("POS").to_list(), augmented.variant_indices.tolist())
+    )
+    assert variant_nodes[125] == augmented.sample_indices[0]
+    assert variant_nodes[150] == augmented.sample_indices[2]
+    assert variant_nodes[151] == augmented.sample_indices[2]
+    assert variant_nodes[160] not in set(augmented.sample_indices)
+
+    with h5py.File(output_h5, "r") as handle:
+        group = handle[block]
+        assert not bool(group.attrs["rare_variant_phase_is_inferred"])
+        assert bool(group.attrs["rare_variant_diploid_dosage_preserved"])
+        assert group.attrs["rare_variant_singletons_direct"] == 3
+        assert group.attrs["rare_variant_nodes_added"] == 1
+        assert group.attrs["rare_variant_edges_added"] == 2
+        assert "nonunique_indices" not in group
+
+
+def test_singletons_add_no_graph_nodes_or_edges(tmp_path):
+    input_h5 = tmp_path / "input.h5"
+    output_h5 = tmp_path / "output.h5"
+    carrier_table = tmp_path / "carriers.tsv"
+    _write_small_block(input_h5)
+    carrier_table.write_text(
+        "CHROM\tPOS\tID\tREF\tALT\tIID\tDOSAGE\n1\t150\tfirst\tG\tA\tiid2\t1\n1\t151\tsecond\tT\tC\tiid2\t1\n"
+    )
+
+    block = "1:1-1000"
+    with h5py.File(input_h5, "r") as handle:
+        original_n = int(handle[block].attrs["n"])
+        original_entries = int(handle[block].attrs["n_entries"])
+
+    stats = augment_rare_variants_file(input_h5, carrier_table, output_h5)
+
+    assert stats.variants_added == 2
+    assert stats.direct_singletons == 2
+    assert stats.nodes_added == 0
+    assert stats.edges_added == 0
+
+    augmented = LinearARG.read(output_h5, block=block, load_metadata=True)
+    new_nodes = augmented.variant_indices[1:]
+    np.testing.assert_array_equal(new_nodes, np.repeat(augmented.sample_indices[2], 2))
+    np.testing.assert_array_equal(
+        augmented @ np.eye(augmented.shape[1]),
+        np.array(
+            [
+                [1, 0, 0],
+                [0, 0, 0],
+                [0, 1, 1],
+                [0, 0, 0],
+            ]
+        ),
+    )
+
+    with h5py.File(output_h5, "r") as handle:
+        group = handle[block]
+        assert int(group.attrs["n"]) == original_n
+        assert int(group.attrs["n_entries"]) == original_entries
+
+
+def test_doubletons_share_a_new_internal_node(tmp_path):
+    input_h5 = tmp_path / "input.h5"
+    output_h5 = tmp_path / "output.h5"
+    carrier_table = tmp_path / "carriers.tsv"
+    _write_small_block(input_h5)
+    carrier_table.write_text(
+        "CHROM\tPOS\tID\tREF\tALT\tIID\tDOSAGE\n"
+        "1\t150\tfirst\tG\tA\tiid1\t1\n"
+        "1\t150\tfirst\tG\tA\tiid2\t1\n"
+        "1\t151\tsecond\tT\tC\tiid1\t1\n"
+        "1\t151\tsecond\tT\tC\tiid2\t1\n"
+    )
+
+    stats = augment_rare_variants_file(input_h5, carrier_table, output_h5)
+
+    assert stats.variants_added == 2
+    assert stats.direct_singletons == 0
+    assert stats.reused_new_nodes == 1
+    assert stats.nodes_added == 1
+    assert stats.edges_added == 2
+
+    augmented = LinearARG.read(output_h5, block="1:1-1000", load_metadata=True)
+    assert augmented.variant_indices[1] == augmented.variant_indices[2]
+    assert augmented.variant_indices[1] not in set(augmented.sample_indices)
+    dense_diploid = augmented @ np.eye(augmented.shape[1])
+    dense_diploid = dense_diploid[0::2] + dense_diploid[1::2]
+    np.testing.assert_array_equal(dense_diploid[:, 1:], np.ones((2, 2)))
+
+
+def test_lineararg_static_augmentation_entry_point(tmp_path):
+    input_h5 = tmp_path / "input.h5"
+    output_h5 = tmp_path / "output.h5"
+    carrier_table = tmp_path / "carriers.tsv"
+    _write_small_block(input_h5)
+    carrier_table.write_text("CHROM\tPOS\tID\tREF\tALT\tIID\tDOSAGE\n1\t150\trs1\tG\tA\tiid2\t1\n")
+
+    stats = LinearARG.augment_rare_variants_file(input_h5, carrier_table, output_h5)
+
+    assert stats.variants_added == 1
+    assert output_h5.exists()
+
+
+def test_read_rare_variant_carriers_rejects_non_rare_total(tmp_path):
+    carrier_table = tmp_path / "carriers.tsv"
+    carrier_table.write_text(
+        "CHROM\tPOS\tID\tREF\tALT\tIID\tDOSAGE\n1\t150\trs1\tG\tA\tiid1\t2\n1\t150\trs1\tG\tA\tiid2\t1\n"
+    )
+
+    with pytest.raises(ValueError, match="allele count 3; expected 1 or 2"):
+        read_rare_variant_carriers(carrier_table)
+
+
+def test_augmentation_never_overwrites_existing_output(tmp_path):
+    input_h5 = tmp_path / "input.h5"
+    output_h5 = tmp_path / "output.h5"
+    carrier_table = tmp_path / "carriers.tsv"
+    _write_small_block(input_h5)
+    carrier_table.write_text("CHROM\tPOS\tID\tREF\tALT\tIID\tDOSAGE\n")
+    output_h5.write_bytes(b"keep")
+
+    with pytest.raises(FileExistsError, match="output already exists"):
+        augment_rare_variants_file(input_h5, carrier_table, output_h5)
+    assert output_h5.read_bytes() == b"keep"
+
+
+@pytest.mark.parametrize("method", ["legacy", "msbf"])
+def test_augment_native_multiallelic_graph(test_data_dir, tmp_path, method):
+    original, genotypes = LinearARG.from_vcf(
+        test_data_dir / "multiallelic_split.vcf",
+        split_multiallelics=True,
+        recombination_method=method,
+        return_genotypes=True,
+    )
+    input_h5 = tmp_path / "input.h5"
+    output_h5 = tmp_path / "augmented.h5"
+    original.add_individual_nodes().write(input_h5, block_info={"chrom": "1", "start": 1, "end": 1000})
+    carriers = tmp_path / "carriers.tsv"
+    carriers.write_text(
+        "CHROM\tPOS\tID\tREF\tALT\tIID\tDOSAGE\n"
+        "1\t170\tsingleton\tA\tC\tS2\t1\n"
+        "1\t180\tdoubleton\tA\tG\tS3\t2\n"
+    )
+    stats = augment_rare_variants_file(input_h5, carriers, output_h5)
+    assert stats.variants_added == 2
+    result = LinearARG.read(output_h5, block="1:1-1000", load_metadata=True)
+    haplotypes = result @ np.eye(result.shape[1])
+    np.testing.assert_array_equal(haplotypes[:, :-2], genotypes.toarray())
+    dosage = haplotypes[0::2] + haplotypes[1::2]
+    np.testing.assert_array_equal(dosage[:, -2:], [[0, 0], [1, 0], [0, 2], [0, 0]])
+    np.testing.assert_array_equal(result.T @ np.eye(result.shape[0]), haplotypes.T)
+
+
+@pytest.mark.parametrize("iids", [["iid1", "iid2", "iid1", "iid2"], ["iid1"] * 4])
+def test_augmentation_rejects_ambiguous_haplotype_iids(tmp_path, iids):
+    input_h5 = tmp_path / "input.h5"
+    output_h5 = tmp_path / "output.h5"
+    _write_small_block(input_h5)
+    with h5py.File(input_h5, "r+") as handle:
+        del handle["iids"]
+        handle.create_dataset("iids", data=np.asarray(iids, dtype="S"))
+    carriers = tmp_path / "carriers.tsv"
+    carriers.write_text("CHROM\tPOS\tID\tREF\tALT\tIID\tDOSAGE\n1\t150\trs1\tG\tA\tiid1\t1\n")
+    with pytest.raises(ValueError, match="adjacent pairs|duplicate IIDs"):
+        augment_rare_variants_file(input_h5, carriers, output_h5)
+    assert not output_h5.exists()
